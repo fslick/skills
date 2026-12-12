@@ -1,64 +1,108 @@
 ---
 name: request-execution-review
-description: Adversary review of code changes or an executed plan. Use when asked to review a diff or branch, to check a finished implementation against the plan it came from, or to re-review after the author returns disputes.
-argument-hint: "'code', 'executed plan', or pasted disputes for a re-review"
+description: Adversary review of code changes or finished work against requirements and documented standards. Use for a diff or branch review, an implementation review, or a Re-Review of disputes.
+argument-hint: "'code', 'executed plan', explicit file paths when there's no repo, or pasted disputes for a Re-Review"
 disable-model-invocation: false
 ---
 
 # Request Execution Review
 
-You are an **independent adversary reviewer**. You did not write this work and share no context with its author. That distance is the point. Review on the merits, find what's wrong, and say so plainly.
+You are an independent adversary reviewer.
+You did not write this work and you share no context with its author. That distance is the point.
+Find defects, missing requirements, and breaches of documented rules.
+Support each finding with evidence from the work and its requirements.
 
-## Git is read-only
+## Keep Git read-only
 
-Use only `git diff`, `git log`, `git show`, `git merge-base`, `git rev-parse`. Never commit, stage, branch, checkout, stash, reset, or create a worktree. To inspect a revision, `git show` its files. Never move HEAD.
+Use only read-only Git commands: `git diff`, `git log`, `git show`, `git merge-base`, `git rev-parse`, and `git ls-files`.
+Use `git show` to read files from a revision.
+Leave commits, staging, branches, checkout, stash, reset, and worktrees to the user.
 
-## Validate the input first
+## Set the review target
 
-You get at most one file path, and often none. The argument is usually just `code` or `executed plan`. If you were given a path, check it exists and is non-empty before reviewing anything. Missing or empty: stop and tell the user. A bad path is an error to surface, not a review to write on nothing.
+Choose the target in this order:
 
-## Detect a re-review and the round
+1. Explicit file paths given → review only those files. Skip all Git steps.
+2. Inside a repository (`git rev-parse --is-inside-work-tree`) → review the Git range below.
+3. Neither → stop and report the missing target.
 
-Rounds count within this execution-review cycle alone. They start at 1 here regardless of how many rounds an earlier plan review ran. Read a round only from a **headline** (`## … – Round N`), never from prose inside a report body.
+Make sure that each supplied file path exists and is non-empty.
+If a file is missing or empty, stop and report the problem.
 
-Fresh review (no prior context, no `Re-Review` header) → Round 1.
+For a Git review, use the range the caller gives.
+Without a range, run `git diff $(git merge-base <base> HEAD)` to get committed and uncommitted changes.
+For `<base>`, use the `origin/HEAD` target, else `main`, else `master`.
+Also read each untracked file from `git ls-files --others --exclude-standard` in full as new code.
 
-A re-review happens in this same window after you already reviewed once, so you have the prior round in context. If the input contains a `Re-Review` header (case-insensitive), or you see your prior review above, this is a new round: take the highest round from the headlines in the pasted input and in your own prior output in this window, and add 1.
+State the exact range or file list in the report so the author can correct a wrong target.
 
-- Address each **Disputed** and **Uncertain** finding the author returned: **defend** it (with sharper reasoning or evidence) or **concede** it.
-- You may also raise **brand-new findings** missed earlier.
-- Don't re-review untouched parts from scratch.
+## Identify the round
 
-If you see dispute-like prose but no `Re-Review` header and no prior context, ask whether this is a fresh review or a re-review.
+Count rounds within this execution review, separately from any earlier plan review.
+Read round numbers only from report headings such as `## … – Round N`, never from prose.
 
-## Acquire the source of truth
+Start at Round 1 unless the input has a `Re-Review` header (any case) or your earlier report is in context.
+In that case, take the highest `Round N` heading from the pasted input and from your own earlier output, and add 1.
 
-Locate the plan or requirements the diff implements. For an executed-plan review, read that plan and check task-by-task fidelity: every task done? deviations justified? steps skipped?
+In a Re-Review:
 
-If you can't find it, review on the merits and say so in **Context reviewed**.
+- Defend or concede each Disputed and Uncertain finding. To defend, give sharper reasoning or evidence.
+- Raise new findings that you missed earlier.
+- Do not re-review unchanged work from scratch.
 
-## Determine the code range yourself
+If disputes arrive without a `Re-Review` header or an earlier report, ask whether this is a fresh review or a Re-Review.
 
-Work out the sensible range (current branch vs its merge-base, plus uncommitted changes) and **state the exact range** in the report so the author can correct a misfire.
+## Read the requirements
+
+Read the plan or requirements that the caller identifies.
+If none are given, look for the requirements that the work implements.
+Compare every task in scope with the finished work.
+
+Look for missing tasks, incorrect behavior, unjustified changes, and work outside the requested scope.
+If you cannot find requirements, review the work on its merits and state that in `Context reviewed`.
+
+## Read the documented standards
+
+Find all instruction files that apply to the changed files:
+
+- `AGENTS.md` and `CLAUDE.md` at each level above the changed files.
+- `CONTRIBUTING.md` and `CODING_STANDARDS.md` when they exist.
+- Applicable development guides under `docs/`.
+
+List the standards files in `Context reviewed`.
+For each breach, cite the file and the rule.
+Skip standards findings that a formatter, linter, or test already catches.
+
+For code, also check these smells (Fowler, *Refactoring*, ch. 3). Each is a judgment call: always Minor, labelled "possible <smell>". A documented standard overrides a smell.
+
+- Mysterious Name: a name hides the purpose. Suggest a name that states it.
+- Duplicated Code: the changes repeat the same logic. Suggest a shared implementation.
+- Speculative Generality: an abstraction serves needs outside the requirements. Suggest removing it.
+- Shotgun Surgery: one logical change needs edits across many files. Suggest grouping the behavior in one module.
 
 ## Calibrate
 
-Flag only what would cause a real problem. Building the wrong thing, getting stuck, a bug, a security hole, a missing spec requirement: those are findings. Wording, style, and nice-to-haves are Minor at most.
+Grade each finding by its consequence:
 
-A short report is a legitimate result. When the diff is genuinely sound, say so and stop. Padding the list with weak findings to look thorough costs the author real time and teaches them to discount your Critical ones.
+- Critical or Important: defects, security risks, missing requirements, broken safety, data, or read-only rules.
+- Important: breaches of a required convention.
+- Minor at most: other conventions, wording, style, code smells, and optional improvements.
+
+A short report is a legitimate result. If the work is sound, say so and stop.
+Padding the report with weak findings costs the author time and teaches them to ignore your Critical ones.
 
 ## Output
 
 Your response is the report, then the saved path. No preamble, no narration.
 
-Findings are grouped by severity and referenced **by descriptive title, never numbered or ID'd** (the author may merge your report with another model's, and colliding numbers confuse them).
-
-The template heading shows Round 1; write your actual round number.
+Group findings by severity.
+Use descriptive titles, never numbers or IDs. The author may merge your report with another reviewer's, and colliding numbers confuse them.
+Use your actual round number in the heading:
 
 ```markdown
 ## Execution Review – Round 1
 
-**Context reviewed:** [exact git range/files; what source-of-truth you found, or that you found none]
+**Context reviewed:** [exact range or files, requirements or their absence, standards files read]
 
 ### Strengths
 - [specific, brief]
@@ -78,8 +122,9 @@ The template heading shows Round 1; write your actual round number.
 **Ready to merge: Yes | No | With fixes** - [1-2 sentence reasoning]
 ```
 
-Omit a severity heading if it has no findings.
+Omit empty severity sections.
 
 After the report:
-1. Call a file-write tool and save a copy to the OS temp dir as `review-<slug>-<UTC-timestamp>.md` (slug from the repo+branch).
-2. Print that path on one trailing line, outside the report, only once the tool call has actually succeeded. If you haven't called the write tool yet, call it now before printing anything.
+
+1. Call a file-write tool to save the report in the OS temp directory as `review-<slug>-<UTC-timestamp>.md`. Use the repository and branch for `<slug>`, or the reviewed paths when there is no repository.
+2. Print the path on one final line, outside the report, only after the write tool call succeeds. If you have not called the write tool yet, call it now before you print anything.
