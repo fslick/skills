@@ -59,7 +59,7 @@ For `resume`, do item 1. Then go to [Resume](#Resume).
 
    In each case, report that `$project` is not a repository root with a commit.
 3. Take each value from its flag. If the flag is not given, use the default:
-   - Model: `gemini-4-hydrogen-medium`.
+   - Model: `gemini-helium-low`.
    - Effort: `medium`.
    - `$network`: `0`, or `1` with `--network` or `--web`. The two flags have the same effect: each adds `read_url(*)` to the allow list (item 7). The web search of agy has no switch and is always on.
    - `$project_mcp`: `0`, or `1` with `--project-mcp`. The value `1` allows the servers in `$project/.agents/mcp_config.json`. Use it only for a repository that you trust. The commands of those servers run outside the sandbox.
