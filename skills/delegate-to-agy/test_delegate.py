@@ -24,11 +24,17 @@ pathlib.Path("made.txt").write_text(prompt); pathlib.Path("dirty.txt").write_tex
 if mode == "commit": os.system("git add -A && git -c user.name=t -c user.email=noreply@example.com commit -qm x")
 if mode.startswith("git "): os.system(mode)
 if mode == "signedout": print("Error: not logged in", file=sys.stderr); sys.exit(1)
-label = "Other" if mode == "fallback" else "Gemini Helium (Low)"
-pathlib.Path(a[a.index("--log-file") + 1]).write_text(
-    'x] Resolving model gemini-helium-low\nx] Propagating selected model override to backend: label="%s"\n' % label)
-print(json.dumps({"status": "SUCCESS", "conversation_id": "t1", "response": "" if mode == "fail" else "done \u201cverbatim\u201d",
-                  "denied_actions": ["mcp(x/y)"] if mode == "fail" else []}))
+# Saved log lines, in the shape agy 1.6.4 writes them.
+resolve = "I1226 02:33:57.055410       1 model_resolver.go:107] Resolving model gemini-helium-low\n"
+def override(label): return f'I1226 02:33:57.055557       1 model_config_manager.go:507] Propagating selected model override to backend: label="{label}"\n'
+good, other = override("Gemini Helium (Low)"), override("Other")
+log = {"fallback": [resolve, other], "early": [other, resolve, good], "earlysame": [good, resolve, good],
+       "late": [resolve, good, other]}.get(mode, [resolve, good])
+pathlib.Path(a[a.index("--log-file") + 1]).write_text("".join(log))
+reply = {"status": "SUCCESS", "conversation_id": "" if mode == "emptyid" else "t1", "response": "" if mode == "fail" else "done \u201cverbatim\u201d",
+         "denied_actions": ["mcp(x/y)"] if mode == "fail" else []}
+if mode == "noid": del reply["conversation_id"]
+print(json.dumps(reply))
 '''
 
 
@@ -84,11 +90,15 @@ with tempfile.TemporaryDirectory() as tmp:
                           ("git -c user.name=t -c user.email=noreply@example.com stash -q", "ref changed: refs/stash")):
         _, _, w = go("plan", "plan.md", mode=command)
         assert w.returncode == 1 and "FAIL git" in w.stdout and want in w.stdout, (command, w.stdout)
-    _, _, w = go("--model", "gemini-helium-low", "plan", "plan.md", mode="fallback")
-    assert w.returncode == 1 and "FAIL model" in w.stdout, w.stdout
+    for mode in ("fallback", "early", "earlysame", "late"):
+        _, _, w = go("--model", "gemini-helium-low", "plan", "plan.md", mode=mode)
+        assert w.returncode == 1 and "FAIL model" in w.stdout, (mode, w.stdout)
     for mode, want in (("fail", "FAIL"), ("signedout", "not signed in")):
         _, _, w = go("plan", "plan.md", mode=mode)
         assert w.returncode == 1 and want in w.stdout and w.stdout.startswith("INCOMPLETE"), (mode, w.stdout)
+    for mode in ("noid", "emptyid"):
+        _, _, w = go("plan", "plan.md", mode=mode)
+        assert w.returncode == 1 and "FAIL session" in w.stdout, (mode, w.stdout)
     (tmp / "plan.md").write_text("x")
     r = sh(sys.executable, HERE / "delegate.py", "plan", "plan.md", cwd=tmp, **env)
     assert r.returncode and "not a git repository root" in r.stderr

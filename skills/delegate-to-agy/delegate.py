@@ -133,15 +133,16 @@ def checks_for(m, out):
     # The JSON never names the model, and agy can fall back silently: the log is the only evidence.
     models = dict(x.split("\t", 1) for x in run(["agy", "models"], check=False).splitlines() if "\t" in x)
     want, log = models.get(m["model"]), (out / "agy.log").read_text(errors="replace") if (out / "agy.log").exists() else ""
-    _, resolved, tail = log.partition(f"Resolving model {m['model']}\n")
-    labels = set(re.findall(r'Propagating selected model override to backend: label="(.*)"', tail))
+    head, resolved, tail = log.partition(f"Resolving model {m['model']}\n")
+    early, labels = (re.findall(r'Propagating selected model override to backend: label="(.*)"', x) for x in (head, tail))
     checks = [
         # A denied command also returns SUCCESS, with an empty response.
         ("result", r.get("status") == "SUCCESS" and bool(r.get("response")) and not denied,
          f"status {r.get('status')}, denied {json.dumps(denied)}"),
     ]
     if m["model"]:  # without --model there is nothing to fall back from
-        checks.append(("model", bool(want and resolved) and labels == {want}, f"expected {want!r}, log shows {sorted(labels)}"))
+        checks.append(("model", bool(want and resolved) and not early and set(labels) == {want},
+                       f"expected {want!r}, log shows {sorted(set(labels))}, before resolving {sorted(set(early))}"))
     return r.get("conversation_id", ""), checks, str(r.get("error") or "")
 
 
@@ -222,6 +223,8 @@ def validate(out):
     checks.insert(0, ("exit", code == "0", f"exit status {code}"))
     if m["session"]:
         checks.append(("session", session == m["session"], f"expected {m['session']}, got {session}"))
+    else:
+        checks.append(("session", bool(session), session or "no conversation_id; this run cannot be resumed"))
     signed_out = SIGNED_OUT.search(stderr + error)
     checks.append(("signin", not signed_out, "agy is not signed in" if signed_out else "ok"))
     m["session"] = session or m["session"]
