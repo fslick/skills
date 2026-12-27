@@ -22,12 +22,15 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FLAGS = ["--ignore-rules", "--json", "-o", "-m", "-C", "-s", "-c", "--disable"]
+FLAGS = ["--ignore-rules", "--json", "-o", "-m", "-C", "-s", "-c", "--disable", "--skip-git-repo-check"]
 CONTRACT = (
     "Implement the plan as written and run its verification. Ask nothing: where the plan is ambiguous or you are "
     "blocked, stop and report. End with a report of what you did, verified, deviated from, and left open.")
 GUARD = ("Edit files in place and leave them unstaged. Hard guardrail: never run git add, commit, branch, checkout, "
          "switch, stash, reset, rebase, push or worktree.")
+READ_ONLY_GUARD = (
+    "You cannot change files. Do not save a report and do not print a path. Return the complete report as your final "
+    "message. Hard guardrail: never run git add, commit, branch, checkout, switch, stash, reset, rebase, push or worktree.")
 SIGNED_OUT = re.compile(r"\b(not (logged|signed) in|log in|sign in|unauthori[sz]ed)\b", re.I)
 SECRET = re.compile(r"(?i)\b(sk-[\w-]{8,}|eyJ[\w.-]{20,}|(?:bearer|token|key|secret)[\"'=: ]+[\w.-]{12,})")
 # Isolation from the user's own Codex setup. Flags win over config files.
@@ -41,14 +44,21 @@ def run(cmd, cwd=None, check=True):
     return r.stdout
 
 
-def find_project(given):
+def find_project(given, read_only=False):
     folder = Path(given or ".").resolve()
+    if not folder.is_dir():
+        sys.exit(f"project directory does not exist: {folder}")
     r = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    root = Path(r.stdout.strip()).resolve() if r.returncode == 0 else None
+    root = Path(r.stdout.strip()).resolve() if r.returncode == 0 and r.stdout.strip() else None
+    if read_only:
+        if not root:
+            return str(folder), False
+        run(["git", "-C", str(root), "rev-parse", "HEAD"])
+        return str(root), True
     if not root or (given and root != folder):
         sys.exit(f"{folder} is not a git repository root; pass --project <root>")
     run(["git", "-C", str(root), "rev-parse", "HEAD"])
-    return str(root)
+    return str(root), True
 
 
 # ---------------------------------------------------------------- change detection
@@ -133,6 +143,7 @@ def isolation(project, project_mcp):
 
 
 def command_for(m, out):
+    read_only = bool(m.get("read_only"))
     net = ["-c", "sandbox_workspace_write.network_access=true"] if m["network"] else []
     chosen = ["-m", m["model"]] if m["model"] else []
     if m["effort"]:
@@ -141,9 +152,12 @@ def command_for(m, out):
               *chosen, *net,
               "-c", f'web_search="{"live" if m["web"] else "disabled"}"', "--json",
               "-o", str(out / "last-message.md")]
+    if read_only:
+        common += ["--skip-git-repo-check"]
+    sandbox = "read-only" if read_only else "workspace-write"
     if m["session"]:  # resume accepts neither -C nor -s
-        return ["codex", "exec", "resume", "--ignore-rules", *common, "-c", 'sandbox_mode="workspace-write"', m["session"], "-"]
-    return ["codex", "exec", "--ignore-rules", *common, "-s", "workspace-write", "-C", m["project"], "-"]
+        return ["codex", "exec", "resume", "--ignore-rules", *common, "-c", f'sandbox_mode="{sandbox}"', m["session"], "-"]
+    return ["codex", "exec", "--ignore-rules", *common, "-s", sandbox, "-C", m["project"], "-"]
 
 
 def checks_for(m, out):
@@ -167,10 +181,11 @@ def checks_for(m, out):
 
 def prompt_for(m, message):
     harness = "You are running in Codex CLI" + (f" on model {m['model']}" if m["model"] else "") + " (OpenAI GPT family)."
+    guard = READ_ONLY_GUARD if m.get("read_only") else GUARD
     if message is not None:
-        return f"{harness}\n\n{message}\n\n{GUARD}\n"
+        return f"{harness}\n\n{message}\n\n{guard}\n"
     if m["form"] == "plan":
-        return (f"{harness}\n\n{CONTRACT} {GUARD}\n\nPlan: {m['target']}\n\n"
+        return (f"{harness}\n\n{CONTRACT} {guard}\n\nPlan: {m['target']}\n\n"
                 "Read and follow the project's agent instruction files.\n")
     head = "Run headless. Where the skill says to ask the user, stop and report what you would have asked."
     if Path(m["project"], ".agents/skills", m["target"], "SKILL.md").exists():
@@ -182,17 +197,18 @@ def prompt_for(m, message):
         if [p.name for p in sibling.iterdir() if p.name not in ("SKILL.md", ".DS_Store", "agents")]:
             sys.exit(f"{sibling} has more files than SKILL.md; it only works from inside the project")
         call = f"Read `{sibling / 'SKILL.md'}` and follow it. Arguments: {m['args']}"
-    return f"{call}\n\n{harness}\n\n{head} {GUARD}\n"
+    return f"{call}\n\n{harness}\n\n{head} {guard}\n"
 
 
-def start(m, message=None):
+def start(m, message=None, in_git=True):
     help_text = run(["codex", "exec", "--help"], check=False)
     missing = [f for f in FLAGS if f not in help_text]
     if missing:
         sys.exit(f"codex no longer supports {missing}")
     out = Path(tempfile.mkdtemp(prefix="delegate-codex.", dir="/tmp"))
     (out / "prompt.txt").write_text(prompt_for(m, message))
-    (out / "before.json").write_text(json.dumps(snapshot(m["project"])))
+    if in_git:
+        (out / "before.json").write_text(json.dumps(snapshot(m["project"])))
     command = command_for(m, out)
     (out / "meta.json").write_text(json.dumps(m, indent=2))
     # The wrapper records the exit status even when this process is long gone.
@@ -205,8 +221,17 @@ def start(m, message=None):
 
 
 def alive(pid):
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(state) and not state.startswith("Z")
+    try:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
 
 
 def wait(out, seconds):
@@ -240,9 +265,14 @@ def validate(out):
     m["session"] = session or m["session"]
     (out / "meta.json").write_text(json.dumps(m, indent=2))
 
-    delta, violations, clean = compare(project, json.loads((out / "before.json").read_text()), snapshot(project))
-    checks.append(("git", not violations, "; ".join(violations[:20]) or "index, HEAD and local refs are unchanged"))
-    stat = run(["git", "-C", project, "diff", "--stat", "--", *clean], check=False) if clean else ""
+    before_file = out / "before.json"
+    if before_file.exists():
+        delta, violations, clean = compare(project, json.loads(before_file.read_text()), snapshot(project))
+        checks.append(("git", not violations, "; ".join(violations[:20]) or "index, HEAD and local refs are unchanged"))
+        stat = run(["git", "-C", project, "diff", "--stat", "--", *clean], check=False) if clean else ""
+    else:
+        delta, violations, stat = [], [], ""
+        checks.append(("git", True, "not a repository, not checked"))
     (out / "delta.txt").write_text("\n".join(delta) + "\n" if delta else "")
     (out / "violations.txt").write_text("\n".join(violations) + "\n" if violations else "")
     (out / "diffstat.txt").write_text(stat)
@@ -259,16 +289,18 @@ def validate(out):
         if message.exists():
             parts.append("The child's report, unconfirmed:\n" + message.read_text())
     parts.append("---\n" + "Changes:\n" + ("\n".join(delta) or "none") + ("\n" + stat if stat else ""))
-    shown = {k: "codex default" if m[k] is None else m[k] for k in ("project", "model", "effort", "network", "web", "project_mcp", "session") if k in m}
+    shown = {k: "codex default" if m[k] is None else m[k]
+             for k in ("project", "model", "effort", "read_only", "network", "web", "project_mcp", "session") if k in m}
     parts.append(f"Run: {out}\n{json.dumps(shown)}")
     if m["session"]:
-        parts.append(f'Resume: delegate-to-codex resume {out} "<message>"')
+        parts.append(f"Resume: delegate-to-codex resume {out} -  (send the message on stdin with a quoted heredoc)")
     (out / "report.md").write_text("\n\n".join(parts) + "\n")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--project", help="git root; default: the current one")
+    p.add_argument("--project", help="project folder (must be a git root unless --read-only); default: the current one")
+    p.add_argument("--read-only", action="store_true", help="prevent the child from writing to the project; allow a project outside Git")
     p.add_argument("--project-mcp", action="store_true", help="trust the project for this run and load its MCP servers, outside the sandbox")
     p.add_argument("--network", action="store_true", help="give shell commands network access")
     p.add_argument("--web", action="store_true", help="turn on web search")
@@ -285,24 +317,31 @@ def main():
         sys.exit("codex is not on PATH")
     text = " ".join(a.args)
     if a.form == "resume":
-        prior = Path(a.target)
+        prior = Path(a.target).resolve()
         m = json.loads((prior / "meta.json").read_text())
         if not m.get("session"):
             sys.exit(f"{prior} has no recorded session; it cannot be resumed")
-        m["project"], m["prior_run"] = find_project(m["project"]), str(prior)
+        m["read_only"] = bool(m.get("read_only")) or a.read_only
+        if m["read_only"] and (m.get("network") or m.get("project_mcp") or a.network or a.project_mcp):
+            sys.exit("--read-only cannot be combined with --network or --project-mcp")
+        project, in_git = find_project(m["project"], read_only=m["read_only"])
+        m["project"], m["prior_run"] = project, str(prior)
         message = sys.stdin.read() if text == "-" else text
         if not message.strip():
             sys.exit("resume needs a message")
-        return start(m, message)
+        return start(m, message, in_git=in_git)
+    if a.read_only and (a.network or a.project_mcp):
+        sys.exit("--read-only cannot be combined with --network or --project-mcp")
     if a.form == "plan":
         plan = Path(a.target).resolve()
         if not plan.is_file() or not plan.stat().st_size:
             sys.exit(f"plan is missing or empty: {plan}")
         a.target = str(plan)
-    m = {"form": a.form, "target": a.target, "args": text, "project": find_project(a.project), "model": a.model,
-         "effort": a.effort, "network": a.network, "web": a.web, "project_mcp": a.project_mcp, "session": "",
-         "prior_run": ""}
-    return start(m)
+    project, in_git = find_project(a.project, read_only=a.read_only)
+    m = {"form": a.form, "target": a.target, "args": text, "project": project, "model": a.model,
+         "effort": a.effort, "read_only": a.read_only, "network": a.network, "web": a.web,
+         "project_mcp": a.project_mcp, "session": "", "prior_run": ""}
+    return start(m, in_git=in_git)
 
 
 if __name__ == "__main__":

@@ -11,14 +11,19 @@ argument-hint: "'plan <path>', 'skill <name> [args]', or 'resume <prior-run-dir>
 ```bash
 python3 <this folder>/delegate.py [options] plan <path>
 python3 <this folder>/delegate.py [options] skill <name> [args]
-python3 <this folder>/delegate.py resume <prior-run-dir> <message>   # or `-` with the message on stdin
+python3 <this folder>/delegate.py resume <prior-run-dir> - <<'EOF'
+<message>
+EOF
 python3 <this folder>/delegate.py wait <run-dir>
 ```
 
-Options go before the form: `--project <git root>`, `--project-mcp`, `--network`, `--web`, `--model`, `--effort`. Pass on only what the user gave. Without `--model` or `--effort`, Codex uses its own configured default, so do not pick one yourself.
+Options go before the form: `--project <dir>`, `--read-only`, `--project-mcp`, `--network`, `--web`, `--model`, `--effort`. Pass on only what the user gave. Without `--model` or `--effort`, Codex uses its own configured default, so do not pick one yourself.
 
+- `--read-only` stops the child from changing files. It allows `--project` to point to a folder outside Git. It refuses `--network` and `--project-mcp`. A `resume` keeps `--read-only`.
 - `--network` gives shell commands network access. `--web` turns on web search. Both are off by default.
 - `--project-mcp` trusts the project for this run and loads its MCP servers. They run outside the sandbox, so use it only for a trusted repo.
+
+For `resume`, pass `-` and send the message on stdin with a quoted heredoc (`<<'EOF'`). A positional message still works for short text without shell characters.
 
 1. Launch. It prints the run directory and returns.
 2. Run `wait` (it blocks up to 9 minutes, so raise your shell timeout). Repeat while it exits 75.
