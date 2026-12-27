@@ -30,7 +30,9 @@ Make sure that each supplied file path exists and is non-empty.
 If a file is missing or empty, stop and report the problem.
 
 For a Git review, use the range the caller gives.
-Without a range, run `git diff $(git merge-base <base> HEAD)` to get committed and uncommitted changes.
+If the caller does not give a range, run `git merge-base <base> HEAD` first.
+Then run `git diff <commit>` with that commit hash.
+This diff covers both committed and uncommitted changes.
 For `<base>`, use the `origin/HEAD` target, else `main`, else `master`.
 Also read each untracked file from `git ls-files --others --exclude-standard` in full as new code.
 
