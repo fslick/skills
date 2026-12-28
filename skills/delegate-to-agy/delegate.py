@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FLAGS = ["-p", "--model", "--effort", "--sandbox", "--settings", "--log-file", "--output-format", "--conversation"]
+FLAGS = ["-p", "--model", "--effort", "--sandbox", "--settings", "--log-file", "--output-format", "--conversation", "--add-dir"]
 CONTRACT = (
     "Implement the plan as written and run its verification. Ask nothing: where the plan is ambiguous or you are "
     "blocked, stop and report. End with a report of what you did, verified, deviated from, and left open.")
@@ -116,10 +116,31 @@ def command_for(m, out):
     if allow:
         (out / "settings.json").write_text(json.dumps({"permissions": {"allow": allow}}))
         settings = ["--settings", str(out / "settings.json")]
-    return ["agy", "-p", (out / "prompt.txt").read_text(), "--sandbox",
+    return ["agy", "-p", (out / "prompt.txt").read_text(), "--sandbox", "--add-dir", m["scratch"],
             *(["--model", m["model"]] if m["model"] else []), *(["--effort", m["effort"]] if m["effort"] else []),
             *(["--conversation", m["session"]] if m["session"] else []), *settings,
             "--log-file", str(out / "agy.log"), "--output-format", "json"]
+
+
+def last_denied(session):
+    if not session:
+        return ""
+    transcript = Path.home() / ".gemini/antigravity-cli/brain" / session / ".system_generated/logs/transcript_full.jsonl"
+    last = ""
+    try:
+        with transcript.open(errors="replace") as log:
+            for line in log:
+                try:
+                    step = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(step, dict) and isinstance(step.get("error"), str):
+                    target = step["error"].partition("user denied permission for ")[2]
+                    if target:
+                        last = target.splitlines()[0]
+    except OSError:
+        return ""
+    return SECRET.sub("[masked]", last)
 
 
 def checks_for(m, out):
@@ -130,6 +151,11 @@ def checks_for(m, out):
     if r.get("response"):
         (out / "last-message.md").write_text(r["response"])
     denied = r.get("denied_actions") or []
+    detail = f"status {r.get('status')}, denied {json.dumps(denied)}"
+    if denied:
+        target = last_denied(r.get("conversation_id") or m["session"])
+        if target:
+            detail += f", last denied: {target}"
     # The JSON never names the model, and agy can fall back silently: the log is the only evidence.
     models = dict(x.split("\t", 1) for x in run(["agy", "models"], check=False).splitlines() if "\t" in x)
     want, log = models.get(m["model"]), (out / "agy.log").read_text(errors="replace") if (out / "agy.log").exists() else ""
@@ -137,8 +163,7 @@ def checks_for(m, out):
     early, labels = (re.findall(r'Propagating selected model override to backend: label="(.*)"', x) for x in (head, tail))
     checks = [
         # A denied command also returns SUCCESS, with an empty response.
-        ("result", r.get("status") == "SUCCESS" and bool(r.get("response")) and not denied,
-         f"status {r.get('status')}, denied {json.dumps(denied)}"),
+        ("result", r.get("status") == "SUCCESS" and bool(r.get("response")) and not denied, detail),
     ]
     if m["model"]:  # without --model there is nothing to fall back from
         checks.append(("model", bool(want and resolved) and not early and set(labels) == {want},
@@ -153,6 +178,8 @@ def prompt_for(m, message):
     if m["model"]:
         family = "Claude" if "claude" in m["model"] else "GPT-OSS" if "gpt" in m["model"] else "Gemini"
         harness = f"You are running in Antigravity CLI (agy) on model {m['model']} ({family})."
+    harness += (f"\n\nPut every file that you make outside the project in {m['scratch']}, even where a skill names "
+                "another /tmp path. An edit to any other file outside the project is denied and ends the run.")
     if message is not None:
         return f"{harness}\n\n{message}\n\n{GUARD}\n"
     if m["form"] == "plan":
@@ -179,6 +206,9 @@ def start(m, message=None):
     if missing:
         sys.exit(f"agy no longer supports {missing}")
     out = Path(tempfile.mkdtemp(prefix="delegate-agy.", dir="/tmp"))
+    scratch = m.get("scratch")
+    if not (isinstance(scratch, str) and scratch and Path(scratch).is_dir()):
+        m["scratch"] = str(Path(tempfile.mkdtemp(prefix="delegate-agy-scratch.", dir="/tmp")).resolve())
     (out / "prompt.txt").write_text(prompt_for(m, message))
     (out / "before.json").write_text(json.dumps(snapshot(m["project"])))
     command = command_for(m, out)
@@ -249,7 +279,7 @@ def validate(out):
         if message.exists():
             parts.append("The child's report, unconfirmed:\n" + message.read_text())
     parts.append("---\n" + "Changes:\n" + ("\n".join(delta) or "none") + ("\n" + stat if stat else ""))
-    shown = {k: "agy default" if m[k] is None else m[k] for k in ("project", "model", "effort", "network", "web", "project_mcp", "allow", "session") if k in m}
+    shown = {k: "agy default" if m[k] is None else m[k] for k in ("project", "scratch", "model", "effort", "network", "web", "project_mcp", "allow", "session") if k in m}
     parts.append(f"Run: {out}\n{json.dumps(shown)}")
     if m["session"]:
         parts.append(f'Resume: delegate-to-agy resume {out} "<message>"')
