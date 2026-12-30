@@ -92,6 +92,20 @@ with tempfile.TemporaryDirectory() as tmp:
         w = sh(sys.executable, HERE / "delegate.py", "wait", run, **env)
         return repo, run, w
 
+    SANDBOX_SETTINGS = {
+        "sandbox": {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+            "failIfUnavailable": True,
+        }
+    }
+    allowed_ro = (
+        "Read,Grep,Glob,"
+        "Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge-base:*),"
+        "Bash(git rev-parse:*),Bash(git status:*),Bash(git ls-files:*),Bash(ls:*)"
+    )
+
     # Basic writable plan run and exact writable flags.
     repo, run, w = go("plan", "plan.md")
     assert w.returncode == 0, w.stdout + w.stderr
@@ -103,16 +117,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Read and follow the project's agent instruction files." in prompt
     assert (repo / "chosen.txt").read_text() == "False False" and "claude default" in w.stdout
     assert f"Resume: delegate-to-claude resume {Path(run).resolve()} -  (send the message on stdin with a quoted heredoc)" in w.stdout
-    assert json.loads((Path(run) / "meta.json").read_text()).get("outside_reads") == []
+    assert "outside_reads" not in json.loads((Path(run) / "meta.json").read_text())
 
     rec = json.loads(log.read_text())
     argv = rec["argv"]
     assert argv[:8] == ["-p", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--output-format", "json", "--permission-mode"]
     assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob,Bash,Edit,Write"
-    assert "--allowedTools" not in argv
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
     settings = json.loads(argv[argv.index("--settings") + 1])
-    assert settings == {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}
+    assert settings == SANDBOX_SETTINGS
     disallowed = argv[argv.index("--disallowedTools") + 1]
     assert disallowed == (
         "Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git reset:*),"
@@ -120,14 +134,22 @@ with tempfile.TemporaryDirectory() as tmp:
         "Bash(git branch:*),Bash(git rebase:*),Bash(git worktree:*)"
     )
 
-    # Model, effort, and --web on writable run.
-    chosen, _, w = go("--model", "sonnet", "--effort", "low", "--web", "plan", "plan.md")
+    # Model, effort, and --web on writable run (new and resumed).
+    chosen, web_run, w = go("--model", "sonnet", "--effort", "low", "--web", "plan", "plan.md")
     assert w.returncode == 0 and (chosen / "chosen.txt").read_text() == "True True", w.stdout
     rec = json.loads(log.read_text())
     assert rec["argv"][rec["argv"].index("--model") + 1] == "sonnet"
     assert rec["argv"][rec["argv"].index("--effort") + 1] == "low"
     assert rec["argv"][rec["argv"].index("--tools") + 1] == "Read,Grep,Glob,Bash,Edit,Write,WebSearch,WebFetch"
-    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "WebSearch,WebFetch"
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob,WebSearch,WebFetch"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+
+    r = sh(sys.executable, HERE / "delegate.py", "resume", web_run, "follow up", cwd=tmp, FAKE_LOG=str(log), **env)
+    assert r.returncode == 0, r.stderr
+    assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
+    rec = json.loads(log.read_text())
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob,WebSearch,WebFetch"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
 
     # Quotes, $ and backticks reach the child unchanged on positional and stdin resume.
     nasty = 'a "b" $HOME `id` \'c\''
@@ -136,23 +158,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
     rec = json.loads(log.read_text())
     assert nasty in rec["prompt"] and rec["argv"][rec["argv"].index("--resume") + 1] == "s1"
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
 
     r = sh(sys.executable, HERE / "delegate.py", "resume", run, "-", cwd=tmp, input=nasty, FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
     assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
     rec = json.loads(log.read_text())
     assert nasty in rec["prompt"]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
 
-    # Legacy meta.json without read_only counts as writable on resume.
+    # Legacy meta.json without read_only and with outside_reads counts as writable on resume and passes no Read(...) rule.
     meta_path = Path(run) / "meta.json"
     meta_data = json.loads(meta_path.read_text())
     meta_data.pop("read_only", None)
+    meta_data["outside_reads"] = ["/tmp/old-outside.md"]
     meta_path.write_text(json.dumps(meta_data))
     r = sh(sys.executable, HERE / "delegate.py", "resume", run, "follow up", cwd=tmp, FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
     assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
     rec = json.loads(log.read_text())
     assert rec["argv"][rec["argv"].index("--permission-mode") + 1] == "acceptEdits"
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert not any("Read(" in arg for arg in rec["argv"])
     assert "Edit files in place" in rec["prompt"]
 
     # Git violations mark writable run INCOMPLETE (including staging a file).
@@ -187,24 +216,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Bash: git status && ls" in w.stdout and "Write: /tmp/out.md" in w.stdout
     assert "Refused:\nBash: git status && ls\nWrite: /tmp/out.md" in w.stdout
 
-    # Outside plan file: allowed via --settings permissions.allow (never --allowedTools), not inlined.
+    # Outside plan file: allowed via --allowedTools (not --settings permissions.allow), not inlined.
     # Path has spaces, commas, parentheses, brackets and non-ASCII characters.
     tricky_dir = tmp / "vault notes (x), [1]"
     tricky_dir.mkdir()
     outside_plan = tricky_dir / "café plan (v2), [final].md"
     outside_plan.write_text("implement this plan", encoding="utf-8")
     outside_resolved = outside_plan.resolve()
-    escaped_outside = str(outside_resolved).replace("[", r"\[").replace("]", r"\]")
-    outside_rule = f"Read(/{escaped_outside})"
-    expected_writable_settings = {
-        "sandbox": {
-            "enabled": True,
-            "autoAllowBashIfSandboxed": True,
-            "allowUnsandboxedCommands": False,
-            "failIfUnavailable": True,
-        },
-        "permissions": {"allow": [outside_rule]},
-    }
     out_repo = make_repo("outside_plan_repo")
     r = sh(sys.executable, HERE / "delegate.py", "plan", str(outside_plan),
            cwd=out_repo, FAKE_LOG=str(log), **env)
@@ -213,13 +231,13 @@ with tempfile.TemporaryDirectory() as tmp:
     w = sh(sys.executable, HERE / "delegate.py", "wait", out_run, **env)
     assert w.returncode == 0, w.stdout + w.stderr
     rec = json.loads(log.read_text())
-    assert "--allowedTools" not in rec["argv"]
-    assert rec["argv"][rec["argv"].index("--settings") + 1] == json.dumps(expected_writable_settings, separators=(",", ":"))
-    assert json.loads((Path(out_run) / "meta.json").read_text()).get("outside_reads") == [str(outside_resolved)]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert "outside_reads" not in json.loads((Path(out_run) / "meta.json").read_text())
     assert f"Plan: {outside_resolved}\n" in rec["prompt"]
     assert "<plan>" not in rec["prompt"] and "</plan>" not in rec["prompt"]
 
-    # Resumed run keeps outside_reads in meta.json and passes the exact same --settings JSON.
+    # Resumed writable run keeps only sandbox settings and passes --allowedTools Read,Grep,Glob.
     r = sh(sys.executable, HERE / "delegate.py", "resume", out_run, "continue",
            cwd=tmp, FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
@@ -227,35 +245,44 @@ with tempfile.TemporaryDirectory() as tmp:
     w = sh(sys.executable, HERE / "delegate.py", "wait", out_res, **env)
     assert w.returncode == 0, w.stdout + w.stderr
     rec = json.loads(log.read_text())
-    assert "--allowedTools" not in rec["argv"]
-    assert rec["argv"][rec["argv"].index("--settings") + 1] == json.dumps(expected_writable_settings, separators=(",", ":"))
-    assert json.loads((Path(out_res) / "meta.json").read_text()).get("outside_reads") == [str(outside_resolved)]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert "outside_reads" not in json.loads((Path(out_res) / "meta.json").read_text())
 
-    # Read-only run with outside plan passes permissions.allow in --settings (not --allowedTools) and does not inline.
+    # Read-only run with outside plan never passes --settings, keeps --allowedTools unchanged, and does not inline.
     r = sh(sys.executable, HERE / "delegate.py", "--read-only", "plan", str(outside_plan),
            cwd=out_repo, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
     w = sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env)
     assert w.returncode == 0, w.stdout + w.stderr
     rec = json.loads(log.read_text())
-    assert "Read(//" not in rec["argv"][rec["argv"].index("--allowedTools") + 1]
-    assert rec["argv"][rec["argv"].index("--settings") + 1] == json.dumps(
-        {"permissions": {"allow": [outside_rule]}}, separators=(",", ":")
-    )
+    assert "--settings" not in rec["argv"]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == allowed_ro
     assert f"Plan: {outside_resolved}\n" in rec["prompt"]
     assert "<plan>" not in rec["prompt"]
 
-    # Special characters \ [ ] * ? { } are each backslash-escaped in the Read rule.
+    # Outside plan with special characters \ [ ] * ? { } passes the path unchanged in the prompt.
     special_plan = tmp / r"p\a[b]*?{c}.md"
     special_plan.write_text("special", encoding="utf-8")
     special_resolved = str(special_plan.resolve())
+    r = sh(sys.executable, HERE / "delegate.py", "plan", str(special_plan),
+           cwd=out_repo, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
+    assert r.returncode == 0, r.stderr
+    assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
+    rec = json.loads(log.read_text())
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert not any("Read(" in arg for arg in rec["argv"])
+    assert f"Plan: {special_resolved}\n" in rec["prompt"]
+
     r = sh(sys.executable, HERE / "delegate.py", "--read-only", "plan", str(special_plan),
            cwd=out_repo, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
     assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
     rec = json.loads(log.read_text())
-    expected_special = "Read(/" + special_resolved.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]").replace("*", r"\*").replace("?", r"\?").replace("{", r"\{").replace("}", r"\}") + ")"
-    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == {"permissions": {"allow": [expected_special]}}
+    assert "--settings" not in rec["argv"]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == allowed_ro
+    assert f"Plan: {special_resolved}\n" in rec["prompt"]
 
     # Non-Git folder fails without --read-only for both plan and skill.
     (tmp / "plan.md").write_text("x")
@@ -269,11 +296,6 @@ with tempfile.TemporaryDirectory() as tmp:
         "You cannot change files. Do not save a report and do not print a path. "
         "Return the complete report as your final message. "
         "Hard guardrail: never run git add, commit, branch, checkout, switch, stash, reset, rebase, push or worktree."
-    )
-    allowed_ro = (
-        "Read,Grep,Glob,"
-        "Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge-base:*),"
-        "Bash(git rev-parse:*),Bash(git status:*),Bash(git ls-files:*),Bash(ls:*)"
     )
     sys_prompt_ro = (
         "Run exactly one command in each Bash call, with no `;`, `&&`, `|` or `$(...)`. "
@@ -318,7 +340,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert rec["argv"][rec["argv"].index("--tools") + 1] == "Read,Grep,Glob,Bash,WebSearch,WebFetch"
     assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == f"{allowed_ro},WebSearch,WebFetch"
 
-    # Resumed --read-only run stays read-only and keeps replacement guard.
+    # Resumed --read-only run stays read-only, keeps replacement guard, and ignores legacy outside_reads.
+    ro_meta_path = Path(ro_run) / "meta.json"
+    ro_meta_data = json.loads(ro_meta_path.read_text())
+    ro_meta_data["outside_reads"] = ["/tmp/old-ro-outside.md"]
+    ro_meta_path.write_text(json.dumps(ro_meta_data))
     r = sh(sys.executable, HERE / "delegate.py", "resume", ro_run, "-",
            cwd=tmp, input=nasty, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
@@ -327,6 +353,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w.returncode == 0, w.stdout + w.stderr
     rec = json.loads(log.read_text())
     assert rec["argv"][rec["argv"].index("--permission-mode") + 1] == "dontAsk"
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == allowed_ro
+    assert "--settings" not in rec["argv"]
+    assert not any("Read(" in arg for arg in rec["argv"])
     assert rec["argv"][rec["argv"].index("--resume") + 1] == "s1"
     assert ro_guard in rec["prompt"] and "Edit files in place" not in rec["prompt"]
     assert nasty in rec["prompt"]
@@ -348,12 +377,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not (Path(ng_run) / "before.json").exists()
         assert "PASS git: not a repository, not checked" in (Path(ng_run) / "validate.txt").read_text()
         rec = json.loads(log.read_text())
+        assert "--settings" not in rec["argv"]
+        assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == allowed_ro
         assert ro_guard in rec["prompt"] and "Edit files in place" not in rec["prompt"]
 
     # Three places for a named skill: .claude/skills -> .agents/skills -> sibling.
     skill_repo = make_repo("skill_repo")
     # 3. Sibling fallback (request-plan-review exists beside delegate-to-claude, outside skill_repo).
-    # Prompt points to the SKILL.md path; outside_reads is allowed via --settings permissions.allow and kept on resume.
+    # Prompt points to the SKILL.md path; --settings holds only sandbox settings and --allowedTools is Read,Grep,Glob.
     r = sh(sys.executable, HERE / "delegate.py", "skill", "request-plan-review", "plan.md",
            cwd=skill_repo, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
     assert r.returncode == 0, r.stderr
@@ -361,13 +392,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sh(sys.executable, HERE / "delegate.py", "wait", sib_run, **env).returncode == 0
     rec = json.loads(log.read_text())
     sibling_path = (HERE.parent / "request-plan-review" / "SKILL.md").resolve()
-    sib_rule = f"Read(/{sibling_path})"
     assert f"Read `{sibling_path}` and follow it. Arguments: plan.md" in rec["prompt"]
     assert "<skill>" not in rec["prompt"] and "</skill>" not in rec["prompt"]
     assert "Read and follow the project's agent instruction files." in rec["prompt"]
-    assert "--allowedTools" not in rec["argv"]
-    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1])["permissions"] == {"allow": [sib_rule]}
-    assert json.loads((Path(sib_run) / "meta.json").read_text()).get("outside_reads") == [str(sibling_path)]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert "outside_reads" not in json.loads((Path(sib_run) / "meta.json").read_text())
 
     r = sh(sys.executable, HERE / "delegate.py", "resume", sib_run, "follow up",
            cwd=tmp, FAKE_MODE="nowrite", FAKE_LOG=str(log), **env)
@@ -375,11 +405,11 @@ with tempfile.TemporaryDirectory() as tmp:
     sib_res = r.stdout.strip()
     assert sh(sys.executable, HERE / "delegate.py", "wait", sib_res, **env).returncode == 0
     rec = json.loads(log.read_text())
-    assert "--allowedTools" not in rec["argv"]
-    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1])["permissions"] == {"allow": [sib_rule]}
-    assert json.loads((Path(sib_res) / "meta.json").read_text()).get("outside_reads") == [str(sibling_path)]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert "outside_reads" not in json.loads((Path(sib_res) / "meta.json").read_text())
 
-    # 2. .agents/skills beats sibling (in-project, so no permissions.allow in --settings).
+    # 2. .agents/skills beats sibling.
     agents_skill = skill_repo / ".agents/skills/request-plan-review"
     agents_skill.mkdir(parents=True)
     (agents_skill / "SKILL.md").write_text("# agents version")
@@ -391,9 +421,9 @@ with tempfile.TemporaryDirectory() as tmp:
     rec = json.loads(log.read_text())
     assert f"Read `{(agents_skill / 'SKILL.md').resolve()}` and follow it." in rec["prompt"]
     assert "<skill>" not in rec["prompt"]
-    assert "--allowedTools" not in rec["argv"]
-    assert "permissions" not in json.loads(rec["argv"][rec["argv"].index("--settings") + 1])
-    assert json.loads((Path(agents_run) / "meta.json").read_text()).get("outside_reads") == []
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert json.loads(rec["argv"][rec["argv"].index("--settings") + 1]) == SANDBOX_SETTINGS
+    assert "outside_reads" not in json.loads((Path(agents_run) / "meta.json").read_text())
 
     # 1. .claude/skills beats .agents/skills (in-project, read by path).
     claude_skill = skill_repo / ".claude/skills/request-plan-review"
@@ -404,6 +434,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert r.returncode == 0, r.stderr
     assert sh(sys.executable, HERE / "delegate.py", "wait", r.stdout.strip(), **env).returncode == 0
     rec = json.loads(log.read_text())
+    assert "--settings" not in rec["argv"]
+    assert rec["argv"][rec["argv"].index("--allowedTools") + 1] == allowed_ro
     assert f"Read `{(claude_skill / 'SKILL.md').resolve()}` and follow it." in rec["prompt"]
     assert "<skill>" not in rec["prompt"]
 

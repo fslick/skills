@@ -141,12 +141,6 @@ def compare(project, before, after):
 
 # ---------------------------------------------------------------- Claude command and checks
 
-# shortcut: Claude Code permission rules still refuse filenames with *, ? or braces even when escaped.
-def read_rule(path):
-    escaped = re.sub(r"([\\\[\]*?{}])", r"\\\1", "/" + path.lstrip("/"))
-    return f"Read(/{escaped})"
-
-
 def command_for(m):
     cmd = [
         "claude", "-p",
@@ -155,7 +149,6 @@ def command_for(m):
         "--disable-slash-commands",
         "--output-format", "json",
     ]
-    read_rules = [read_rule(p) for p in m.get("outside_reads") or []]
     if m.get("read_only"):
         tools = "Read,Grep,Glob,Bash" + (",WebSearch,WebFetch" if m.get("web") else "")
         allowed = ALLOWED_TOOLS + (",WebSearch,WebFetch" if m.get("web") else "")
@@ -166,21 +159,16 @@ def command_for(m):
             "--disallowedTools", "Bash(git * --output*)",
             "--append-system-prompt", SYSTEM_PROMPT,
         ]
-        if read_rules:
-            cmd += ["--settings", json.dumps({"permissions": {"allow": read_rules}}, separators=(",", ":"))]
     else:
         tools = "Read,Grep,Glob,Bash,Edit,Write" + (",WebSearch,WebFetch" if m.get("web") else "")
-        settings = {"sandbox": dict(WRITABLE_SANDBOX)}
-        if read_rules:
-            settings["permissions"] = {"allow": read_rules}
+        allowed = "Read,Grep,Glob" + (",WebSearch,WebFetch" if m.get("web") else "")
         cmd += [
             "--permission-mode", "acceptEdits",
             "--tools", tools,
-            "--settings", json.dumps(settings, separators=(",", ":")),
+            "--allowedTools", allowed,
+            "--settings", json.dumps({"sandbox": dict(WRITABLE_SANDBOX)}, separators=(",", ":")),
             "--disallowedTools", WRITABLE_DISALLOWED,
         ]
-        if m.get("web"):
-            cmd += ["--allowedTools", "WebSearch,WebFetch"]
     if m.get("model"):
         cmd += ["--model", m["model"]]
     if m.get("effort"):
@@ -231,16 +219,14 @@ def resolve_skill(project, name):
     for base in (Path(project, ".claude/skills", name), Path(project, ".agents/skills", name)):
         skill_md = base / "SKILL.md"
         if skill_md.is_file():
-            return skill_md.resolve(), False
+            return skill_md.resolve()
     sibling = HERE.parent / name
     skill_md = sibling / "SKILL.md"
     if not skill_md.is_file():
         sys.exit(f"skill {name!r} is neither in the project nor beside this skill")
     if [p.name for p in sibling.iterdir() if p.name not in ("SKILL.md", ".DS_Store", "agents")]:
         sys.exit(f"{sibling} has more files than SKILL.md; it only works from inside the project")
-    resolved = skill_md.resolve()
-    outside = not resolved.is_relative_to(Path(project).resolve())
-    return resolved, outside
+    return skill_md.resolve()
 
 
 def prompt_for(m, message):
@@ -252,11 +238,7 @@ def prompt_for(m, message):
         return (f"{harness}\n\n{CONTRACT} {guard}\n\nPlan: {m['target']}\n\n"
                 "Read and follow the project's agent instruction files.\n")
     head = "Run headless. Where the skill says to ask the user, stop and report what you would have asked."
-    skill_file, is_outside = resolve_skill(m["project"], m["target"])
-    if is_outside:
-        m.setdefault("outside_reads", [])
-        if str(skill_file) not in m["outside_reads"]:
-            m["outside_reads"].append(str(skill_file))
+    skill_file = resolve_skill(m["project"], m["target"])
     call = f"Read `{skill_file}` and follow it." + (f" Arguments: {m['args']}" if m["args"] else "")
     return (f"{call}\n\n{harness}\n\n{head} {guard}\n\n"
             "Read and follow the project's agent instruction files.\n")
@@ -389,7 +371,6 @@ def main():
             sys.exit(f"{prior} has no recorded session; it cannot be resumed")
         m["read_only"] = bool(m.get("read_only")) or a.read_only
         m.setdefault("web", False)
-        m.setdefault("outside_reads", [])
         project, in_git = find_project(m["project"], read_only=m["read_only"])
         m["project"], m["prior_run"] = project, str(prior)
         message = sys.stdin.read() if text == "-" else text
@@ -402,12 +383,8 @@ def main():
             sys.exit(f"plan is missing or empty: {plan}")
         a.target = str(plan)
     project, in_git = find_project(a.project, read_only=a.read_only)
-    outside_reads = []
-    if a.form == "plan" and not Path(a.target).is_relative_to(Path(project).resolve()):
-        outside_reads = [a.target]
     m = {"form": a.form, "target": a.target, "args": text, "project": project, "model": a.model,
-         "effort": a.effort, "read_only": a.read_only, "web": a.web, "session": "",
-         "outside_reads": outside_reads, "prior_run": ""}
+         "effort": a.effort, "read_only": a.read_only, "web": a.web, "session": "", "prior_run": ""}
     return start(m, in_git=in_git)
 
 

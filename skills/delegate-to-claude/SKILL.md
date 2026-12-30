@@ -22,6 +22,8 @@ Put options before the form: `--project <dir>`, `--read-only`, `--web`, `--model
 - `--read-only` stops the child from changing files. It allows `--project` to point to a folder outside Git. A `resume` keeps `--read-only`.
 - `--web` turns on `WebSearch` and `WebFetch`. Both are off by default.
 
+A run can read any file that the user's account can read, but its file tools change files only in the project.
+
 For `resume`, pass `-` as the message. Send the message on stdin with a quoted heredoc (`<<'EOF'`). A positional message still works for short text without shell characters.
 
 1. Launch the run. The script prints the run directory and returns at once.
